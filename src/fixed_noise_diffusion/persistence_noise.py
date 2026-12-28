@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import torch
@@ -11,6 +11,7 @@ from .noise import FixedPoolNoiseSampler, GaussianNoiseSampler, _positive_int
 
 
 CONDITIONS = ("gaussian", "persistent", "refresh_10", "union_10", "refresh_1", "union_1")
+MATCHED_TAIL = "matched_tail_10"
 
 
 def tensor_hash(value: torch.Tensor) -> str:
@@ -28,7 +29,7 @@ class ExposurePlan:
     image_shape: tuple[int, int, int] = (3, 32, 32)
 
     def __post_init__(self) -> None:
-        if self.condition not in CONDITIONS:
+        if self.condition not in CONDITIONS and self.condition != MATCHED_TAIL:
             raise ValueError(f"Unknown persistence condition: {self.condition}")
         for name in ("epochs", "draws_per_epoch", "pool_size"):
             _positive_int(name, getattr(self, name))
@@ -38,6 +39,8 @@ class ExposurePlan:
             raise ValueError("image_shape must contain three positive integers")
         if self.epochs % self.interval:
             raise ValueError("Training epochs must be divisible by the refresh interval")
+        if self.condition == MATCHED_TAIL and self.blocks < 2:
+            raise ValueError("Matched-tail training needs both a prefix and a final block")
 
     @property
     def interval(self) -> int:
@@ -55,6 +58,10 @@ class ExposurePlan:
     def total_draws(self) -> int:
         return self.epochs * self.draws_per_epoch
 
+    @property
+    def tail_start(self) -> int:
+        return (self.epochs - self.interval) * self.draws_per_epoch
+
     def sequence(self) -> torch.Tensor:
         if self.condition == "gaussian":
             return torch.empty(0, dtype=torch.long)
@@ -65,6 +72,9 @@ class ExposurePlan:
         if self.condition.startswith("union_"):
             permutation = torch.randperm(self.total_draws, generator=torch.Generator().manual_seed(300_000 + self.seed))
             local = local[permutation]
+        elif self.condition == MATCHED_TAIL:
+            permutation = torch.randperm(self.tail_start, generator=torch.Generator().manual_seed(300_000 + self.seed))
+            local[:self.tail_start] = local[permutation]
         return local
 
 
@@ -86,6 +96,21 @@ class ScheduledNoiseSampler:
         self.device = device
         self.sequence = plan.sequence()
         self.sequence_sha256 = tensor_hash(self.sequence)
+        self.matched_tail_identity = {}
+        if plan.condition == MATCHED_TAIL:
+            reference = replace(plan, condition="refresh_10").sequence()
+            split = plan.tail_start
+            if not torch.equal(self.sequence[split:], reference[split:]):
+                raise ValueError("Matched tail differs from the blockwise sequence")
+            if not torch.equal(torch.bincount(self.sequence[:split]), torch.bincount(reference[:split])):
+                raise ValueError("Matched prefix has different template exposure counts")
+            self.matched_tail_identity = {
+                "tail_start": split, "prefix_permutation_seed": 300_000 + plan.seed,
+                "refresh_sequence_sha256": tensor_hash(reference),
+                "refresh_prefix_sha256": tensor_hash(reference[:split]),
+                "prefix_sha256": tensor_hash(self.sequence[:split]),
+                "tail_sha256": tensor_hash(self.sequence[split:]),
+            }
         self.bank = None if plan.condition == "gaussian" else (build_bank(plan) if bank is None else bank)
         if self.bank is not None:
             expected = (plan.epochs * plan.pool_size, *plan.image_shape)
@@ -106,6 +131,8 @@ class ScheduledNoiseSampler:
 
     @property
     def active_block(self) -> int:
+        if self.plan.condition == MATCHED_TAIL:
+            return self.plan.blocks - 1 if self.epoch > self.plan.epochs - self.plan.interval else 0
         return max(0, self.epoch - 1) // self.plan.interval if self.plan.condition.startswith("refresh_") else 0
 
     def sample(self, batch_size: int) -> torch.Tensor:
@@ -129,6 +156,11 @@ class ScheduledNoiseSampler:
         if not 0 <= active < self.plan.blocks:
             raise ValueError("Invalid active pool block")
         size = self.plan.pool_size * (self.plan.blocks if self.plan.condition.startswith("union_") else 1)
+        if self.plan.condition == MATCHED_TAIL:
+            if active not in (0, self.plan.blocks - 1):
+                raise ValueError("Invalid matched-tail phase")
+            if active == 0:
+                size = self.plan.pool_size * (self.plan.blocks - 1)
         pool = None
         pool_seed = self.plan.bank_seed + 1_000_003
         if role == "current":
@@ -149,6 +181,8 @@ class ScheduledNoiseSampler:
 
     def fingerprint(self) -> dict[str, Any]:
         blocks = list(range(self.plan.blocks)) if self.plan.condition.startswith("union_") else [self.active_block]
+        if self.plan.condition == MATCHED_TAIL and self.active_block == 0:
+            blocks = list(range(self.plan.blocks - 1))
         return {
             "fingerprint_version": 2,
             "plan": asdict(self.plan),
@@ -159,6 +193,7 @@ class ScheduledNoiseSampler:
             "epoch": self.epoch,
             "exposure_sha256": tensor_hash(self.counts),
             "unique_templates_seen": int((self.counts > 0).sum()),
+            **self.matched_tail_identity,
         }
 
     def state_dict(self) -> dict[str, Any]:
